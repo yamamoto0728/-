@@ -884,6 +884,14 @@
   /* ログイン・引き継ぎ（2026-11-02）。アプリの中の最初の画面は全面、Web 版はシート */
   .authgate{position:absolute;inset:0;z-index:39;background:linear-gradient(180deg,var(--night),var(--night2));display:none;flex-direction:column;overflow-y:auto;padding:calc(48px + env(safe-area-inset-top)) 24px 30px}
   .authgate.show{display:flex}
+  /* サービス停止中の画面（2026-12-11。supabase/tama_stop.sql の tama_stop で出る）。ほかのどの画面よりも上 */
+  .svcstop{position:absolute;inset:0;z-index:9990;background:var(--night);display:none;flex-direction:column;align-items:center;justify-content:center;overflow-y:auto;text-align:center;padding:calc(32px + env(safe-area-inset-top)) 28px 32px}
+  .svcstop.show{display:flex}
+  .svcstop h2{font-size:20px;font-weight:800;line-height:1.4;margin:0 0 12px;color:var(--ink);word-break:auto-phrase}
+  .svcstop p{font-size:14px;line-height:1.7;margin:0 0 14px;color:var(--muted);max-width:320px}
+  .svcstop .svcmsg{color:var(--ink);background:var(--surface2);border-radius:12px;padding:12px 14px;white-space:pre-line}
+  .svcstop .btn{width:100%;max-width:320px;padding:14px;font-size:15px;margin:8px 0 16px}
+  .svcstop .svcfoot{font-size:12px;margin:0}.svcstop .svcfoot a{color:inherit;font-weight:700}
   .aulogo{font-weight:900;font-size:34px;text-align:center;color:var(--amber-deep);margin-bottom:22px;letter-spacing:.04em}
   .auh{font-size:19px;font-weight:800;text-align:center;margin-bottom:8px;color:var(--ink)}
   .auh2{font-size:19px;font-weight:800;margin-bottom:8px;color:var(--ink)}
@@ -2489,6 +2497,8 @@
   <div class="homegate" id="homeGate"></div>
   <!-- ログイン・引き継ぎ（2026-11-02）。アプリの中は最初に全面で出す（authGate）、Web 版は設定からシートで開く（authOverlay） -->
   <div class="authgate" id="authGate"></div>
+  <!-- サービス停止中（2026-12-11。出す・消すは Supabase の tama_stop / tama_start だけで切りかわる） -->
+  <div class="svcstop" id="svcStop"></div>
   <div class="aintro" id="appIntro" role="dialog" aria-modal="true" aria-labelledby="aiH"></div>
   <div class="overlay" id="authOverlay" onclick="if(event.target===this)closeAuth()"><div class="sheet" id="authSheet" style="padding:24px 22px 30px"></div></div>
   <div class="overlay" id="overlay" onclick="if(event.target===this)closeSheet()"><div class="sheet" id="sheet"></div></div>
@@ -3770,6 +3780,7 @@ async function initBackend(){
   if(!configured){ $('#configNotice').style.display='flex'; return false; }
   try{
     sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+    const svc = svcFetch(sb);   // サービス停止中か（下で結果を見る。待ち時間を増やさないように、先に聞いておく）
     // 端末に残っているログイン情報をまず localStorage から読む（通信しない）。
     // getUser() はSupabaseに問い合わせに行くので、電波が悪いと user が null で返る。
     // それだけを見て signInAnonymously() すると、登録済みの人が起動のたびに別人になり、
@@ -3782,6 +3793,9 @@ async function initBackend(){
     // 前からアプリを匿名で使っていた人は、その匿名アカウントにメールを結びつけるので、データはそのまま
     if(isNativeApp() && (!user || !user.email)){ myId = user ? user.id : null; openAuth({gate:true}); return false; }
     // 🌐 Web 版：アプリに引き継いでログアウトした後は、黙って新しいアカウントを作らずに、そう伝える
+    // サービス停止中は、ここで止める（新しい匿名アカウントも作らない）。アプリはログインの後に見る：
+    // 審査用のアカウント（tama_stop_allow）だけは停止中も使えるので、審査の人がログインできるように（2026-12-11）
+    if(svcShow(await svc))return false;
     if(!user && !isNativeApp() && xferLeft()){ openXferLeft(); return false; }
     if(!user){ const cap = await captchaToken().catch(()=>undefined); const r = await sb.auth.signInAnonymously(cap?{options:{captchaToken:cap}}:undefined);
       // 回数制限（同じ回線から短い時間に多くの人が登録した時など）は、原因と違う文を出さない（2026-10-15 のレビュー：学園祭のブースのWi-Fi）
@@ -3797,6 +3811,45 @@ async function initBackend(){
     return true;
   }catch(e){ backendError('バックエンドに接続できません: '+e.message); return false; }
 }
+/* ---------- サービス停止中（2026-12-11 あおの依頼。supabase/tama_stop.sql） ----------
+   ・SQL Editor で select tama_stop('お知らせ') → アプリも Web も、この画面だけになる。select tama_start() → 元に戻る（アプリの更新は要らない）
+   ・開いた時（initBackend・ホーム画面に追加の案内の時）と、開いている間は3分ごと・画面に戻った時に確かめる
+   ・確かめられない時（SQL の実行前・通信できない・4秒たっても返事がない）は止めない。データはサーバーの入口でも断っている */
+let svcStopped=false, svcAt=0;
+async function svcFetch(c){
+  svcAt=Date.now();
+  try{ const r=await Promise.race([c.rpc('tama_service_status'),new Promise(ok=>setTimeout(()=>ok(null),4000))]); return r&&!r.error&&r.data||null; }catch(e){ return null; }
+}
+function svcShow(s){
+  if(!s||!s.stopped)return false;
+  svcStopped=true;
+  const mail=CONTACT.email?`<a href="mailto:${esc(CONTACT.email)}">${esc(CONTACT.email)}</a>`:'運営（法政大学 糸久ゼミ）', el=$('#svcStop');
+  el.innerHTML=`<div class="aulogo">ちかく</div><h2>ただいまサービスを停止しています</h2>
+    <p>再開まで、しばらくお待ちください。</p>${s.message?`<p class="svcmsg">${esc(s.message)}</p>`:''}
+    <p>アカウントとプロフィールは残っています。<br>停止中は、位置もすれ違いも記録しません。</p>
+    <button class="btn btn-primary" onclick="svcRetry(this)">もう一度確かめる</button>
+    <p class="svcfoot">お問い合わせ・アカウントの削除は ${mail} まで</p>`;
+  el.classList.add('show');
+  return true;
+}
+async function svcRetry(b){
+  if(b){ b.disabled=true; b.textContent='確かめています…'; }
+  const s=await svcFetch(sb||svcAnon());
+  if(s&&!s.stopped){ location.reload(); return; }
+  if(b){ b.disabled=false; b.textContent='もう一度確かめる'; }
+  if(s)svcShow(s); else if(b)b.textContent='つながりません。電波の良い所でもう一度';
+}
+// ログインする前（ホーム画面に追加の案内）に聞く時の窓口。端末のログイン情報は読まない・書かない
+const svcAnon=()=>window.supabase.createClient(SUPABASE_URL,SUPABASE_ANON_KEY,{auth:{persistSession:false,autoRefreshToken:false,detectSessionInUrl:false}});
+async function svcWatch(){
+  if(document.visibilityState!=='visible'||Date.now()-svcAt<60e3)return;
+  if(svcStopped){ svcRetry(); return; }
+  if(!sb||!myId||authSt.gate)return;   // アプリのログインの途中は開き直さない（ログインの後に確かめる）
+  const s=await svcFetch(sb);
+  if(s&&s.stopped)location.reload();   // 動いている画面（位置・一覧の更新）を全部止めるため、開き直して停止画面にする
+}
+setInterval(svcWatch,180e3);
+document.addEventListener('visibilitychange',svcWatch);
 // 端末の印（運営が人を止めた時、同じ端末で作り直したアカウントも止めるため）。ランダムな文字で、個人の情報は入っていない
 function deviceKey(){
   try{ let k=localStorage.getItem('tama_dev'); if(!k){ k=crypto.randomUUID?crypto.randomUUID():Date.now().toString(36)+Math.random().toString(36).slice(2); localStorage.setItem('tama_dev',k); } return k; }catch(e){ return ''; }
@@ -4777,7 +4830,7 @@ function obMove(d){
   onStart();
 }
 async function onStart(){
-  if(!myId){ if(!(await initBackend())){ if(!configured||bannedNow||authSt.gate) return; myId='local-'+uuid(); } }
+  if(!myId){ if(!(await initBackend())){ if(!configured||bannedNow||svcStopped||authSt.gate) return; myId='local-'+uuid(); } }
   const name=$('#obName').value.trim(), age=parseInt($('#obAge').value)||null;
   const bioVal=$('#obBio').value.trim();
   if(ngCheck(bioVal)){ toast('⚠️ 自己紹介に不適切な言葉が含まれています。修正してください。'); return; }
@@ -11900,7 +11953,7 @@ registerSW();
   // LINE の中のブラウザで開いた時は、URLに openExternalBrowser=1 を付けて開き直すと、LINE が Safari／Chrome で開いてくれる（2026-10-08）。
   // 効かなかった時は、付いた状態のまま下の案内が出る（もう一度は開き直さないので繰り返さない）
   if(needHomeGate()&&isLineBrowser()&&!/openExternalBrowser=1/.test(location.search)){ location.replace(externalUrl()); return; }
-  if(needHomeGate()){ renderHomeGate(); loadGateCount(); funnelLog('web'); return; }
+  if(needHomeGate()){ renderHomeGate(); loadGateCount(); funnelLog('web'); if(configured&&window.supabase)svcFetch(svcAnon()).then(svcShow); return; }
   // ホーム画面から開いている時は「ホーム画面に追加すると便利」の案内（ようこそ画面・使い方ガイドの最後の1枚）を出さない
   if(isStandalone()){ const a=$('.addhome'); if(a)a.remove(); for(let i=GUIDE.length-1;i>=0;i--)if(GUIDE[i].action)GUIDE.splice(i,1); }
   fesTick(); setInterval(fesTick,20000);
